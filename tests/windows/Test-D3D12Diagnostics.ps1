@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 if($GpuValidation -and !$Device){throw '-GpuValidation requires -Device'}
 
 # Compile the platform-owned source through PSC's file-backed compiler.
-$buildScript=Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/Build-D3D12Diagnostics.ps1'
+$buildScript=Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/Build-WindowsDiagnostics.ps1'
 $tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $temporary=Join-Path $tempRoot ('psc-d3d12-'+[Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporary)

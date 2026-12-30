@@ -39,4 +39,9 @@ jobs:
           ./tests/Test-SourcePolicy.ps1
       - name: Compile and test host contracts
         shell: pwsh
-        run: ./tests/windows/Test-D3D12Diagnostics.ps1 -PscPath ./_psc/PSC.ps1
+        run: |
+          ./tests/windows/Test-D3D12Diagnostics.ps1 -PscPath ./_psc/PSC.ps1
+          ./tests/windows/Test-D3D12Timing.ps1 -PscPath ./_psc/PSC.ps1
+          ./tests/windows/Test-EtwDiagnostics.ps1 -PscPath ./_psc/PSC.ps1
+          ./tests/windows/Test-SecurityEvents.ps1 -PscPath ./_psc/PSC.ps1
+          ./tests/windows/Test-DumpDiagnostics.ps1 -PscPath ./_psc/PSC.ps1

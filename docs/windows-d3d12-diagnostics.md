@@ -7,7 +7,7 @@ Platform-tools owns the Windows D3D12 debug configuration, InfoQueue capture, DR
 Use PowerShell 7.7 and a clean checkout of [PSC](https://github.com/MansfieldPlumbing/PSC/tree/5ea5576b13ea06cfe6b144a235272882b127af0e) at commit `5ea5576b13ea06cfe6b144a235272882b127af0e`. The build checks that revision and the compiler file's working-tree status. Choose an output directory without an existing `D3D12Diagnostics.dll`.
 
 ```powershell
-./scripts/Build-D3D12Diagnostics.ps1 -PscPath <path-to-PSC.ps1> -OutputDirectory <output-directory>
+./scripts/Build-WindowsDiagnostics.ps1 -Diagnostic D3D12 -PscPath <path-to-PSC.ps1> -OutputDirectory <output-directory>
 ./tests/windows/Test-D3D12Diagnostics.ps1 -PscPath <path-to-PSC.ps1>
 ```
 
@@ -23,6 +23,16 @@ Each breadcrumb copies up to 64 chronological operations around the completion p
 
 `PscD3D12DispatchIdentity.Create` accepts a command-list debug name, logical operation index, dispatch GUID, shader SHA-256, source revision digest and originating PSC operation name. `evidence.Associate(identities)` associates a unique command-list name and an included dispatch opcode and index with the caller's mapping. Duplicate mappings are rejected and ambiguous names remain unassociated. The caller must set unique command-list names and preserve the mapping when recording. The mapping does not independently authenticate shader, source or dispatch identity, or distinguish command-list reuse. PowerML workload instrumentation remains a separate integration.
 
+## Timing and adapter budgets
+
+`PscD3D12Timing.Open(owner)` retains the device and owns a direct queue, command list, timestamp queries, readback buffer and fence. Record work through the borrowed `CommandListAddress()`, then call `Submit()` and poll `TryRead()` until it returns a result. Keep all referenced resources alive until the fence completes. Dispose the session after completion. A failed signal after execution leaves resources retained until device removal because completion cannot be established.
+
+The result contains GPU ticks, queue frequency, elapsed seconds and a GPU/CPU calibration pair. The CPU value is a QPC tick. Calibration can drift while the GPU is idle. This queue measures only its own recorded work and excludes host setup and transfer costs.
+
+`PscD3D12Timing.ReadBudget(owner, node, segment)` resolves the device's adapter by LUID and reads the selected local or nonlocal budget. Its typed adapter identity includes the DXGI description, vendor, device, subsystem, revision, flags, dedicated memory and session-local LUID. LUIDs distinguish adapters within a Windows session and are not persistent hardware serials. Budget values can change between reads.
+
+Run `./tests/windows/Test-D3D12Timing.ps1 -PscPath <path-to-PSC.ps1>` for host checks. Add `-Device` for an empty-list timestamp and budget smoke test on the default adapter. This does not qualify a model workload or any named physical adapter.
+
 See Microsoft's [DRED guidance](https://learn.microsoft.com/en-us/windows/win32/direct3d12/use-dred) and [InfoQueue interface](https://learn.microsoft.com/en-us/windows/win32/api/d3d12sdklayers/nn-d3d12sdklayers-id3d12infoqueue). Real device removal, per-adapter qualification and automatic workload evidence remain unverified by the host tests.
 
-The initial implementation was transferred from the reviewed PSC diagnostic candidate at `3fe7f81e415c827c02cbc03e2aed49224a1bb4a7`. Its deterministic compiled artifact had SHA-256 `DFB13AB7182278B5E2A62D00907C914F5593975FEE7657681DC4FA1CCCF6278E`, matching the PSC faculty build on the development host.
+The initial implementation was transferred from the reviewed PSC diagnostic candidate at `3fe7f81e415c827c02cbc03e2aed49224a1bb4a7`. Before timing was added, its deterministic compiled artifact had SHA-256 `DFB13AB7182278B5E2A62D00907C914F5593975FEE7657681DC4FA1CCCF6278E`, matching the PSC faculty build on the development host. Timing and adapter identity extend that artifact.

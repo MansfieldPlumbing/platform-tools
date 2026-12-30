@@ -13,10 +13,11 @@ try{
     $null=& $gate -RepositoryPath $fixture -IncludeUntracked
     [IO.File]::WriteAllText((Join-Path $fixture 'prohibited.cs'),'')
     [IO.File]::WriteAllText((Join-Path $fixture 'private.txt'),('password'+'='+('x'*24)))
+    [IO.File]::WriteAllText((Join-Path $fixture 'compiler.ps1'),('Add'+'-Type'))
     [string]$failure=''
     try{$null=& $gate -RepositoryPath $fixture -IncludeUntracked}catch{$failure=$_.Exception.Message}
-    if(!$failure.Contains('prohibited source extension') -or !$failure.Contains('CredentialAssignment')){throw 'The policy gate did not reject both fixture findings'}
-    'PASS source policy accepts clean input and rejects prohibited extensions and synthetic credentials'
+    if(!$failure.Contains('prohibited source extension') -or !$failure.Contains('CredentialAssignment') -or !$failure.Contains('prohibited compiler')){throw 'The policy gate did not reject the fixture findings'}
+    'PASS source policy accepts clean input and rejects prohibited source, compilers and synthetic credentials'
 }finally{
     $resolved=[IO.Path]::GetFullPath($fixture)
     if([IO.Path]::GetDirectoryName($resolved) -ne $temp.TrimEnd([IO.Path]::DirectorySeparatorChar) -or ![IO.Path]::GetFileName($resolved).StartsWith('platform-policy-') -or [IO.Path]::GetFileName($resolved).Length -ne 48){throw 'Unexpected fixture directory'}
