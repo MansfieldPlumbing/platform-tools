@@ -5,7 +5,7 @@
 .DESCRIPTION
     Implements independent Android Debug Bridge (ADB) protocol over Windows WinUSB:
     - Zero adb.exe or TCP 5037 ADB server dependency.
-    - Zero Add-Type, Roslyn, or C# compilation (Header-driven Dynamic P/Invoke).
+    - WinUSB imports are compiled through PSC from file-backed typed source.
     - Device discovery and explicit device selection.
     - Wire framing with 24-byte header validation, magic XOR check, and checksum verification.
     - RSA token authentication via SHA-1 SignHash (PKCS#1 v1.5).
@@ -51,12 +51,18 @@ param(
     [string] $RegistryRoot,
     [hashtable] $DevicePaths,
     [string] $TraceInstance,
-    [switch] $AllowGlobalTrace
+    [switch] $AllowGlobalTrace,
+    [switch] $BuildNative,
+    [string] $PscPath,
+    [string] $NativeArtifact,
+    [string] $NativeSha256
 )
 
 $ErrorActionPreference = 'Stop'
 $script:AdbRegistryRoot = $RegistryRoot
 $script:AdbDevicePaths = $DevicePaths
+$script:AdbNativeArtifact = $NativeArtifact
+$script:AdbNativeSha256 = $NativeSha256
 
 function Confirm-AdbDevicePath {
     param([Parameter(Mandatory)][string] $Path, [switch] $Pattern)
@@ -94,6 +100,44 @@ function Get-AdbRegistryRoot {
     $script:AdbRegistryRoot
 }
 
+function Get-AdbNativeArtifact {
+    if ([string]::IsNullOrWhiteSpace($script:AdbNativeArtifact) -or
+        -not [IO.Path]::IsPathFullyQualified($script:AdbNativeArtifact) -or
+        $script:AdbNativeSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Supply the full -NativeArtifact path and its -NativeSha256 digest.'
+    }
+    $file = Get-Item -LiteralPath $script:AdbNativeArtifact
+    if ($file -isnot [IO.FileInfo] -or $file.FullName.IndexOfAny([char[]]@('"', "`r", "`n")) -ge 0) {
+        throw 'NativeArtifact must identify a file with a safe path.'
+    }
+    $file.FullName
+}
+
+function Build-AdbNative {
+    param([string] $CompilerPath, [string] $OutputPath)
+    if ([string]::IsNullOrWhiteSpace($CompilerPath) -or [string]::IsNullOrWhiteSpace($OutputPath)) {
+        throw 'Supply -PscPath and -NativeArtifact for the native build.'
+    }
+    $compiler = (Resolve-Path -LiteralPath $CompilerPath).ProviderPath
+    if ([IO.Path]::GetFileName($compiler) -cne 'PSC.ps1') { throw 'PscPath must identify PSC.ps1.' }
+    $root = Split-Path -Parent $compiler
+    $revision = & git -C $root rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $revision -cne '5ea5576b13ea06cfe6b144a235272882b127af0e') {
+        throw 'PSC revision differs from the pinned compiler.'
+    }
+    $changes = @(& git -C $root status --porcelain=v1 --untracked-files=no -- (Split-Path -Leaf $compiler))
+    if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'The pinned PSC compiler has local changes.' }
+    $source = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'WinUsbNative.ps1')
+    if ($source.Count -ne 1) { throw 'The file-backed WinUSB source was not found.' }
+    $output = [IO.Path]::GetFullPath($OutputPath)
+    if (Test-Path -LiteralPath $output) { throw 'The native output already exists.' }
+    $build = & $compiler -Mode Compile -SourcePath $source[0].FullName -ClassNames @('UsbAdbNativeImports') -OutputPath $output -Deterministic
+    if (!(Test-Path -LiteralPath $output) -or (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash -cne $build.SHA256) {
+        throw 'The native artifact digest does not match the PSC build.'
+    }
+    $build
+}
+
 # Pairing source: historical Spake2.cs, SHA-256
 # 1B2FC8EB93684D3B8F439C75005925188206CD5694A3F6352B923D8EECEC8DEE.
 # This is the existing HKDF call, not the SPAKE25519 exchange. The byte[]
@@ -127,60 +171,16 @@ class AdbPairingKey {
 # =============================================================================
 
 class UsbAdbNative {
-    static [Type] $_nativeType = $null
-
-    static [Type] GetNativeType() {
-        if ($null -ne [UsbAdbNative]::_nativeType) {
-            return [UsbAdbNative]::_nativeType
+    static [Type] Load([string] $artifact, [string] $sha256) {
+        $bytes = [IO.File]::ReadAllBytes($artifact)
+        $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+        if (-not [string]::Equals($actual, $sha256, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The native artifact digest differs.'
         }
-
-        $suffix = [Guid]::NewGuid().ToString('N')
-        $assembly = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly(
-            [Reflection.AssemblyName]::new("UsbAdb.Native.$suffix"),
-            [Reflection.Emit.AssemblyBuilderAccess]::Run
-        )
-        $module = $assembly.DefineDynamicModule("UsbAdb.Native.$suffix")
-        $type = $module.DefineType(
-            "UsbAdb.Native_$suffix",
-            [Reflection.TypeAttributes]'Public,Abstract,Sealed'
-        )
-        $flags = [Reflection.MethodAttributes]'Public,Static,PinvokeImpl'
-        $cc = [Runtime.InteropServices.CallingConvention]::Winapi
-        $cs = [Runtime.InteropServices.CharSet]::None
-
-        $winusbSignatures = @(
-            @('WinUsb_Initialize', [int32], @([IntPtr], [IntPtr])),
-            @('WinUsb_Free', [int32], @([IntPtr])),
-            @('WinUsb_QueryInterfaceSettings', [int32], @([IntPtr], [byte], [IntPtr])),
-            @('WinUsb_QueryPipe', [int32], @([IntPtr], [byte], [byte], [IntPtr])),
-            @('WinUsb_SetPipePolicy', [int32], @([IntPtr], [byte], [uint32], [uint32], [IntPtr])),
-            @('WinUsb_ReadPipe', [int32], @([IntPtr], [byte], [IntPtr], [uint32], [IntPtr], [IntPtr])),
-            @('WinUsb_WritePipe', [int32], @([IntPtr], [byte], [IntPtr], [uint32], [IntPtr], [IntPtr])),
-            @('WinUsb_ResetPipe', [int32], @([IntPtr], [byte])),
-            @('WinUsb_AbortPipe', [int32], @([IntPtr], [byte]))
-        )
-
-        foreach ($sig in $winusbSignatures) {
-            $m = $type.DefinePInvokeMethod(
-                $sig[0], 'winusb.dll', $sig[0], $flags,
-                [Reflection.CallingConventions]::Standard,
-                $sig[1], $sig[2], $cc, $cs
-            )
-            $m.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
-        }
-
-        $mLast = $type.DefinePInvokeMethod(
-            'GetLastError', 'kernel32.dll', 'GetLastError', $flags,
-            [Reflection.CallingConventions]::Standard,
-            [uint32], [Type[]]::new(0), $cc, $cs
-        )
-        $mLast.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
-
-        [UsbAdbNative]::_nativeType = $type.CreateType()
-        return [UsbAdbNative]::_nativeType
+        $assembly = [Reflection.Assembly]::Load($bytes)
+        return $assembly.GetType('UsbAdbNativeImports', $true)
     }
 }
-
 # =============================================================================
 # 2. Cryptographic Keys & Authentication Utilities
 # =============================================================================
@@ -194,43 +194,98 @@ class UsbAdbCrypto {
         return [IO.Path]::GetFullPath($keyPath)
     }
 
+    static [Security.AccessControl.FileSecurity] KeySecurity() {
+        if (-not [OperatingSystem]::IsWindows()) { throw 'Protected ADB key storage requires Windows.' }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        [Security.Principal.SecurityIdentifier]$sid = $null
+        try { $sid = $identity.User } finally { $identity.Dispose() }
+        if ($null -eq $sid) { throw 'The current Windows identity has no user SID.' }
+        $security = [Security.AccessControl.FileSecurity]::new()
+        $security.SetOwner($sid)
+        $security.SetAccessRuleProtection($true, $false)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, [Security.AccessControl.FileSystemRights]::FullControl,
+            [Security.AccessControl.AccessControlType]::Allow)
+        $security.AddAccessRule($rule)
+        return $security
+    }
+
+    static [System.IO.FileStream] CreateProtectedFile([string] $path) {
+        $security = [UsbAdbCrypto]::KeySecurity()
+        return [IO.FileSystemAclExtensions]::Create(
+            [IO.FileInfo]::new($path), [IO.FileMode]::CreateNew,
+            [Security.AccessControl.FileSystemRights]::Write, [IO.FileShare]::None,
+            4096, [IO.FileOptions]::WriteThrough, $security)
+    }
+
+    static [void] CheckKeySecurity([IO.FileStream] $stream) {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        [Security.Principal.SecurityIdentifier]$sid = $null
+        try { $sid = $identity.User } finally { $identity.Dispose() }
+        $security = [IO.FileSystemAclExtensions]::GetAccessControl($stream)
+        $owner = $security.GetOwner([Security.Principal.SecurityIdentifier])
+        if ($null -eq $sid -or $owner -ne $sid -or -not $security.AreAccessRulesProtected) {
+            throw 'The existing ADB key must have a protected owner-only ACL.'
+        }
+        foreach ($rule in $security.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+                $rule.IdentityReference -ne $sid) {
+                throw 'The existing ADB key grants access to another identity.'
+            }
+        }
+    }
+
     static [System.Security.Cryptography.RSA] LoadOrCreateKey() {
         return [UsbAdbCrypto]::LoadOrCreateKey([UsbAdbCrypto]::GetDefaultKeyPath())
     }
 
-    static [System.Security.Cryptography.RSA] LoadOrCreateKey([string]$path) {
-        if ([string]::IsNullOrWhiteSpace($path)) {
-            $path = [UsbAdbCrypto]::GetDefaultKeyPath()
+    static [System.Security.Cryptography.RSA] LoadOrCreateKey([string] $path) {
+        if ([string]::IsNullOrWhiteSpace($path) -or -not [IO.Path]::IsPathFullyQualified($path)) {
+            throw 'The ADB key path must be fully qualified.'
+        }
+        if (-not [OperatingSystem]::IsWindows()) { throw 'Protected ADB key storage requires Windows.' }
+        if ([IO.File]::Exists($path)) {
+            $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $rsa = [Security.Cryptography.RSA]::Create()
+            [string]$pem = ''
+            try {
+                [UsbAdbCrypto]::CheckKeySecurity($stream)
+                if ($stream.Length -gt 65536) { throw 'The existing ADB key is too large.' }
+                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true, 4096, $true)
+                try { $pem = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                $rsa.ImportFromPem($pem)
+                $pem = $null
+                return $rsa
+            } catch {
+                $rsa.Dispose()
+                throw 'The existing ADB key could not be securely loaded.'
+            } finally { $stream.Dispose() }
         }
 
-        if (Test-Path -Path $path) {
-            $pem = [System.IO.File]::ReadAllText($path)
-            $rsa = [System.Security.Cryptography.RSA]::Create()
-            $rsa.ImportFromPem($pem)
-            return $rsa
+        $parent = [IO.Path]::GetDirectoryName($path)
+        if (-not [IO.Directory]::Exists($parent)) { throw 'The ADB key directory must already exist.' }
+        $rsa = [Security.Cryptography.RSA]::Create(2048)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($rsa.ExportPkcs8PrivateKeyPem())
+        $stream = $null
+        try {
+            $stream = [UsbAdbCrypto]::CreateProtectedFile($path)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } catch {
+            $rsa.Dispose()
+            throw 'The ADB key could not be created securely. Inspect the key directory before retrying.'
+        } finally {
+            [Array]::Clear($bytes, 0, $bytes.Length)
+            if ($null -ne $stream) { $stream.Dispose() }
         }
-
-        $rsa = [System.Security.Cryptography.RSA]::Create(2048)
-        $dir = [System.IO.Path]::GetDirectoryName($path)
-        if (-not (Test-Path $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        }
-        [System.IO.File]::WriteAllText($path, $rsa.ExportPkcs8PrivateKeyPem())
-        $pub = [UsbAdbCrypto]::EncodeAdbPublicKey($rsa, "$env:USERNAME@$env:COMPUTERNAME")
-        [System.IO.File]::WriteAllText("$path.pub", $pub)
         return $rsa
     }
 
     static [string] GetPublicKeyString() {
-        $pubPath = "$([UsbAdbCrypto]::GetDefaultKeyPath()).pub"
-        if (Test-Path $pubPath) {
-            $existing = ([System.IO.File]::ReadAllText($pubPath)).Trim()
-            if ($existing.Length -gt 0) { return $existing }
-        }
         $rsa = [UsbAdbCrypto]::LoadOrCreateKey()
-        return [UsbAdbCrypto]::EncodeAdbPublicKey($rsa, "$env:USERNAME@$env:COMPUTERNAME")
+        try { return [UsbAdbCrypto]::EncodeAdbPublicKey($rsa, "$env:USERNAME@$env:COMPUTERNAME") }
+        finally { $rsa.Dispose() }
     }
-
     static [string] EncodeAdbPublicKey([System.Security.Cryptography.RSA]$rsa, [string]$name) {
         $params = $rsa.ExportParameters($false)
         $nBytes = $params.Modulus
@@ -471,18 +526,18 @@ class UsbAdbClient : IDisposable {
     [System.Collections.Generic.HashSet[uint32]]$_openStreams = [System.Collections.Generic.HashSet[uint32]]::new()
     [hashtable]$_pending = @{}
 
-    UsbAdbClient([UsbAdbDeviceInfo]$selectedDevice) {
-        $this.Init($selectedDevice, [UsbAdbCrypto]::LoadOrCreateKey())
+    UsbAdbClient([UsbAdbDeviceInfo]$selectedDevice, [Type]$native) {
+        $this.Init($selectedDevice, [UsbAdbCrypto]::LoadOrCreateKey(), $native)
     }
 
-    UsbAdbClient([UsbAdbDeviceInfo]$selectedDevice, [System.Security.Cryptography.RSA]$rsa) {
-        $this.Init($selectedDevice, $rsa)
+    UsbAdbClient([UsbAdbDeviceInfo]$selectedDevice, [System.Security.Cryptography.RSA]$rsa, [Type]$native) {
+        $this.Init($selectedDevice, $rsa, $native)
     }
 
-    [void] Init([UsbAdbDeviceInfo]$selectedDevice, [System.Security.Cryptography.RSA]$rsa) {
+    [void] Init([UsbAdbDeviceInfo]$selectedDevice, [System.Security.Cryptography.RSA]$rsa, [Type]$native) {
         $this.Device = $selectedDevice
         $this._rsa = $rsa
-        $this._native = [UsbAdbNative]::GetNativeType()
+        $this._native = $native
 
         [IntPtr[]]$usbOut = [IntPtr[]]::new(1)
         $this._usbPin = [Runtime.InteropServices.GCHandle]::Alloc($usbOut, [Runtime.InteropServices.GCHandleType]::Pinned)
@@ -505,7 +560,7 @@ class UsbAdbClient : IDisposable {
                     break
                 }
 
-                $err = $this._native::GetLastError()
+                $err = [Runtime.InteropServices.Marshal]::GetLastPInvokeError()
                 $this._devHandle.Dispose()
                 $this._devHandle = $null
 
@@ -602,7 +657,7 @@ class UsbAdbClient : IDisposable {
         # the first packet as a duplicate and reads later bytes as a header.
         foreach ($pipe in @($this._pipeIn, $this._pipeOut)) {
             if ($this._native::WinUsb_ResetPipe($this._usbHandle, $pipe) -eq 0) {
-                throw [System.ComponentModel.Win32Exception]::new([int]$this._native::GetLastError())
+                throw [System.ComponentModel.Win32Exception]::new([int][Runtime.InteropServices.Marshal]::GetLastPInvokeError())
             }
         }
     }
@@ -630,7 +685,7 @@ class UsbAdbClient : IDisposable {
         try {
             $ok = $this._native::WinUsb_WritePipe($this._usbHandle, $this._pipeOut, $hPin.AddrOfPinnedObject(), 24, $wPin.AddrOfPinnedObject(), [IntPtr]::Zero)
             if ($ok -eq 0) {
-                $err = $this._native::GetLastError()
+                $err = [Runtime.InteropServices.Marshal]::GetLastPInvokeError()
                 throw [System.ComponentModel.Win32Exception]::new([int]$err)
             }
         } finally {
@@ -645,7 +700,7 @@ class UsbAdbClient : IDisposable {
             try {
                 $ok = $this._native::WinUsb_WritePipe($this._usbHandle, $this._pipeOut, $dPin.AddrOfPinnedObject(), [uint32]$data.Length, $wPin.AddrOfPinnedObject(), [IntPtr]::Zero)
                 if ($ok -eq 0) {
-                    $err = $this._native::GetLastError()
+                    $err = [Runtime.InteropServices.Marshal]::GetLastPInvokeError()
                     throw [System.ComponentModel.Win32Exception]::new([int]$err)
                 }
             } finally {
@@ -666,7 +721,7 @@ class UsbAdbClient : IDisposable {
         try {
             $ok = $this._native::WinUsb_ReadPipe($this._usbHandle, $this._pipeIn, $hPin.AddrOfPinnedObject(), [uint32]$bufSize, $rPin.AddrOfPinnedObject(), [IntPtr]::Zero)
             if ($ok -eq 0) {
-                $err = $this._native::GetLastError()
+                $err = [Runtime.InteropServices.Marshal]::GetLastPInvokeError()
                 throw [System.ComponentModel.Win32Exception]::new([int]$err)
             }
         } finally {
@@ -710,7 +765,7 @@ class UsbAdbClient : IDisposable {
                 try {
                     $ok = $this._native::WinUsb_ReadPipe($this._usbHandle, $this._pipeIn, $cPin.AddrOfPinnedObject(), $chunkSize, $rPin.AddrOfPinnedObject(), [IntPtr]::Zero)
                     if ($ok -eq 0) {
-                        $err = $this._native::GetLastError()
+                        $err = [Runtime.InteropServices.Marshal]::GetLastPInvokeError()
                         throw [System.ComponentModel.Win32Exception]::new([int]$err)
                     }
                 } finally {
@@ -1397,14 +1452,18 @@ function Start-AdbServer {
     [CmdletBinding()]
     param([switch] $Foreground)
     $registryRoot = Get-AdbRegistryRoot
+    $nativeArtifact = Get-AdbNativeArtifact
+    $nativeHash = $script:AdbNativeSha256
     if (-not $Foreground) {
         if (Test-AdbServer) { return }
         $self = $PSCommandPath
-        Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-NonInteractive', '-File', "`"$self`"", 'start-server', '-Foreground', '-RegistryRoot', "`"$registryRoot`"") -WindowStyle Hidden | Out-Null
+        Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-NonInteractive', '-File', "`"$self`"", 'start-server', '-Foreground', '-RegistryRoot', "`"$registryRoot`"", '-NativeArtifact', "`"$nativeArtifact`"", '-NativeSha256', $nativeHash) -WindowStyle Hidden | Out-Null
         $probe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $script:AdbPipeName, [System.IO.Pipes.PipeDirection]::InOut)
         try { $probe.Connect(15000) } finally { $probe.Dispose() }
         return
     }
+    $nativeType = [UsbAdbNative]::Load($nativeArtifact, $nativeHash)
+    $keyPath = $env:PLATFORM_TOOLS_ADB_KEY
     $security = [System.IO.Pipes.PipeSecurity]::new()
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     $security.AddAccessRule([System.IO.Pipes.PipeAccessRule]::new($user, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow))
@@ -1429,6 +1488,10 @@ function Start-AdbServer {
                 if ($request.Op -notin 'stream-read', 'stream-write', 'stream-close' -and
                     $request.RegistryRoot -cne $registryRoot) {
                     throw 'The connection holder uses a different RegistryRoot. Stop it before changing the root.'
+                }
+                if ($request.Op -notin 'stream-read', 'stream-write', 'stream-close' -and
+                    ($request.NativeSha256 -ine $nativeHash -or $request.KeyPath -cne $keyPath)) {
+                    throw 'The connection holder uses different native or key settings. Stop it before changing them.'
                 }
                 switch ($request.Op) {
                     'kill' { $running = $false; $response = @{ ExitCode = 0 } }
@@ -1469,7 +1532,7 @@ function Start-AdbServer {
                         $wasCached = $clients.ContainsKey($device.InstanceId)
                         $client = $clients[$device.InstanceId]
                         if ($null -eq $client) {
-                            $client = [UsbAdbClient]::new($device)
+                            $client = [UsbAdbClient]::new($device, $nativeType)
                             try { $client.Connect() } catch { $client.Dispose(); $known = $null; throw }
                             $clients[$device.InstanceId] = $client
                         }
@@ -1484,7 +1547,7 @@ function Start-AdbServer {
                             if ($wasCached -and $request.Op -notin 'root', 'unroot') {
                                 $known = @(Get-UsbAdbDevices)
                                 $device = Select-UsbAdbDevice -Selector ([string]$request.Device) -Devices $known
-                                $client = [UsbAdbClient]::new($device)
+                                $client = [UsbAdbClient]::new($device, $nativeType)
                                 try { $client.Connect() } catch { $client.Dispose(); $known = $null; throw }
                                 $clients[$device.InstanceId] = $client
                                 try { $response = Invoke-AdbClientOperation -Client $client -Request $request -Streams $streams }
@@ -1514,6 +1577,9 @@ function Invoke-AdbRequest {
     # Sends one request to the connection holder, starting it if needed.
     param([Parameter(Mandatory)] [hashtable] $Request)
     $Request.RegistryRoot = Get-AdbRegistryRoot
+    [void](Get-AdbNativeArtifact)
+    $Request.NativeSha256 = $script:AdbNativeSha256
+    $Request.KeyPath = $env:PLATFORM_TOOLS_ADB_KEY
     if (-not (Test-AdbServer)) { Start-AdbServer }
     [AdbStream]::Request($Request)
 }
@@ -2132,6 +2198,10 @@ Set-Alias -Name adb-trace-stop  -Value Stop-AdbTrace
 Set-Alias -Name adb-bundle      -Value Save-AdbForensicBundle
 Set-Alias -Name adb-exp         -Value Invoke-AdbExperiment
 
+if ($BuildNative) {
+    Build-AdbNative -CompilerPath $PscPath -OutputPath $NativeArtifact
+    return
+}
 if ($FunctionsOnly -or $Command -ceq 'functions') { return }
 
 # Command and API invocation use the same operations. -Api returns objects;

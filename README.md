@@ -22,13 +22,23 @@ $memoryInfo = Read-Host 'Path to a Linux memory-information file'
 - The Windows PnP commands used for discovery, including `Get-PnpDevice`.
 - Exclusive access to the selected USB interface. Close competing ADB clients before using the tool. The script does not stop another application's server.
 
-The client uses .NET cryptography and Reflection.Emit to project WinUSB calls. It does not require `adb.exe` or the standard TCP port 5037 server. It does not yet use PSC's compiled native execution path.
+The client uses .NET cryptography and PSC-compiled, file-backed WinUSB imports. It does not require `adb.exe` or the standard TCP port 5037 server. Build the native imports with PowerShell 7.7 and [PSC at the pinned revision](https://github.com/MansfieldPlumbing/PSC/tree/5ea5576b13ea06cfe6b144a235272882b127af0e).
+
+```powershell
+$adb = Read-Host 'Path to the ADB script'
+$psc = Read-Host 'Path to the pinned PSC compiler'
+$native = Read-Host 'Full path for a new native artifact'
+$build = & $adb -BuildNative -PscPath $psc -NativeArtifact $native
+$digest = $build.SHA256
+```
+
+The build checks the PSC revision and compiler file status, refuses to overwrite an artifact, and reports its SHA-256. Retain that digest with the artifact. Runtime loading verifies the digest before loading the compiled assembly.
 
 ## Configuration
 
 Supply `-RegistryRoot` for device operations. It identifies the Windows registry key containing the ADB device-class interface key. The client appends the ADB interface GUID. Obtain the root from the approved configuration for the host. The client does not guess a registry location.
 
-Set `PLATFORM_TOOLS_ADB_KEY` to the full path of the authorized private key. The client can create the key and its public companion if the key does not exist. Protect the directory and key material. The connection holder inherits the environment when it starts. Stop this tool's holder before changing the key setting.
+Set `PLATFORM_TOOLS_ADB_KEY` to the full path of the authorized private key. The parent directory must already exist. The client creates a new private key with a protected owner-only Windows ACL and never overwrites an existing key. Existing keys must have a protected owner-only ACL or loading is refused. The private key is stored as unencrypted PEM, so protect the directory and storage. The public key is derived from the private key on request. The connection holder inherits the environment when it starts. Stop this tool's holder before changing the key setting.
 
 Supply `-DevicePaths` for diagnostics and installation. Its keys identify paths on the Android device, and its values must be absolute paths from the device's approved layout. Path values may contain letters, digits, periods, underscores, hyphens and separators. Keys ending in `Pattern` also accept glob characters `*`, `[` and `]`. Relative segments, whitespace and shell metacharacters are rejected. The null sink must identify the device's null device. The client cannot establish that a supplied path has the intended meaning without device access.
 
@@ -60,8 +70,8 @@ The following commands connect to an authorized device. Supply the registry root
 ```powershell
 $registry = Read-Host 'Windows device-class registry root'
 $env:PLATFORM_TOOLS_ADB_KEY = Read-Host 'Full path to the authorized ADB key'
-& $adb devices -RegistryRoot $registry
-& $adb shell -RegistryRoot $registry -Device 0 -Api 'id'
+& $adb devices -RegistryRoot $registry -NativeArtifact $native -NativeSha256 $digest
+& $adb shell -RegistryRoot $registry -NativeArtifact $native -NativeSha256 $digest -Device 0 -Api 'id'
 ```
 
 To run capability discovery, supply the device paths from the approved layout.
@@ -74,7 +84,7 @@ foreach ($name in @('NullDevice', 'BootId', 'FastRpcEvents', 'TraceRoot',
     'AdspDevicesPattern', 'CdspDevicesPattern', 'VendorRpcPattern', 'CdspTombstones')) {
     $paths[$name] = Read-Host "Device path for $name"
 }
-& $adb caps -RegistryRoot $registry -Device 0 -DevicePaths $paths -Api
+& $adb caps -RegistryRoot $registry -NativeArtifact $native -NativeSha256 $digest -Device 0 -DevicePaths $paths -Api
 ```
 
 Commands include `shell` with stdout, stderr and exit status, binary `exec-out`, `push`, `pull`, and `install`. The `-Api` switch returns objects where supported. `exec-out -Api` returns a byte array. The `stream` command returns an owned .NET stream for a device service such as `tcp:<port>` or `localabstract:<name>`. Dispose the stream when finished.
@@ -100,8 +110,10 @@ $test = Read-Host 'Path to the device-free ADB test script'
 & $test
 $reportTest = Read-Host 'Path to the platform report test script'
 & $reportTest
+$nativeTest = Read-Host 'Path to the ADB native test script'
+& $nativeTest -PscPath $psc
 ```
 
-The initial client was extracted from [PSC](https://github.com/MansfieldPlumbing/PSC/blob/5ea5576b13ea06cfe6b144a235272882b127af0e/scripts/adb.ps1) at commit `5ea5576b13ea06cfe6b144a235272882b127af0e`, with source SHA-256 `4572136E555FA74B20C9001784C4714F63A0A559D36E042D0ADB5427D66D7D9F`. The extraction makes host and device paths explicit, changes the holder name to avoid mixing with legacy copies, and resolves the source revision from the client checkout when available. Existing pinned consumers retain their copies until explicitly migrated and verified.
+The initial client was extracted from [PSC](https://github.com/MansfieldPlumbing/PSC/blob/5ea5576b13ea06cfe6b144a235272882b127af0e/scripts/adb.ps1) at commit `5ea5576b13ea06cfe6b144a235272882b127af0e`, with source SHA-256 `4572136E555FA74B20C9001784C4714F63A0A559D36E042D0ADB5427D66D7D9F`. The extraction makes host and device paths explicit, changes the holder name to avoid mixing with legacy copies, and resolves the source revision from the client checkout when available. The WinUSB imports are compiled through PSC. Existing pinned consumers retain their copies until explicitly migrated and verified.
 
-The checks cover parsing, local help and version, synthetic device selection, path validation and generated diagnostic commands with a mocked transport. They do not establish real-device transport, permissions or diagnostic parity. Historical device receipts remain in the consuming projects and apply to their pinned revisions.
+The checks cover parsing, local help and version, synthetic device selection, path validation, generated diagnostic commands with a mocked transport, PSC import lowering, and protected key creation and rejection on Windows. The native test compiles the imports and creates a temporary synthetic key. The checks do not establish real-device transport, permissions or diagnostic parity. Historical device receipts remain in the consuming projects and apply to their pinned revisions.
