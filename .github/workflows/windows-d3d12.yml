@@ -1,0 +1,42 @@
+name: Windows diagnostics
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: MansfieldPlumbing/PSC
+          ref: 5ea5576b13ea06cfe6b144a235272882b127af0e
+          path: _psc
+          persist-credentials: false
+      - name: Install pinned PowerShell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'pwsh.zip'
+          $folder = Join-Path $env:RUNNER_TEMP 'pwsh-pinned'
+          Invoke-WebRequest 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine '8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48') { throw 'PowerShell archive hash differs' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $folder
+          $folder | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check source policy
+        shell: pwsh
+        run: |
+          ./scripts/Test-SourcePolicy.ps1
+          ./tests/Test-SourcePolicy.ps1
+      - name: Compile and test host contracts
+        shell: pwsh
+        run: ./tests/windows/Test-D3D12Diagnostics.ps1 -PscPath ./_psc/PSC.ps1
