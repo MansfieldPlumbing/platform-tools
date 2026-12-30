@@ -45,3 +45,9 @@ jobs:
           ./tests/windows/Test-EtwDiagnostics.ps1 -PscPath ./_psc/PSC.ps1
           ./tests/windows/Test-SecurityEvents.ps1 -PscPath ./_psc/PSC.ps1
           ./tests/windows/Test-DumpDiagnostics.ps1 -PscPath ./_psc/PSC.ps1
+      - name: Test ADB and host reports without a device
+        shell: pwsh
+        run: |
+          ./tests/Test-Adb.ps1
+          ./tests/Test-AdbNative.ps1 -PscPath ./_psc/PSC.ps1
+          ./tests/Test-PlatformDiagnosticReport.ps1
