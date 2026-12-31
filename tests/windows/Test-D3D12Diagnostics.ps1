@@ -1,8 +1,12 @@
 #requires -Version 7.4
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$PscPath, [switch]$Device, [switch]$GpuValidation)
+param([Parameter(Mandatory)][string]$PscPath, [switch]$Device, [switch]$GpuValidation,
+      [switch]$ListAdapters, [switch]$Timing, [long[]]$AdapterLuid)
 $ErrorActionPreference='Stop'
 if($GpuValidation -and !$Device){throw '-GpuValidation requires -Device'}
+if($PSBoundParameters.ContainsKey('AdapterLuid') -and !$Device){throw '-AdapterLuid requires -Device'}
+if($Timing -and !$Device){throw '-Timing requires -Device'}
+if($PSBoundParameters.ContainsKey('AdapterLuid') -and $AdapterLuid.Count -eq 0){throw 'At least one adapter LUID is required'}
 
 # Compile the platform-owned source through PSC's file-backed compiler.
 $buildScript=Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/Build-WindowsDiagnostics.ps1'
@@ -19,6 +23,29 @@ try{
     $deviceType=$assembly.GetType('PscD3D12Device',$true)
     $evidenceType=$assembly.GetType('PscD3D12Evidence',$true)
     $identityType=$assembly.GetType('PscD3D12DispatchIdentity',$true)
+    $adaptersType=$assembly.GetType('PscD3D12Adapters',$true)
+    $adapterType=$assembly.GetType('PscD3D12AdapterIdentity',$true)
+    $sample=[Array]::CreateInstance($adapterType,4)
+    for($i=0;$i -lt $sample.Length;$i++){
+        $item=$adapterType::new();$item.Luid=10+$i;$item.Description=@('A','B','A','Software')[$i]
+        $item.Flags=if($i -eq 3){2}else{0};$sample.SetValue($item,$i)
+    }
+    if($adaptersType::SelectLuid($sample,11).Description -cne 'B' -or $adaptersType::SelectDescription($sample,'b').Luid -ne 11){throw 'Hardware selection differs'}
+    foreach($bad in @(
+        { $null=$adaptersType::SelectLuid($sample,99) },
+        { $null=$adaptersType::SelectLuid($sample,13) },
+        { $null=$adaptersType::SelectDescription($sample,'A') },
+        { $null=$adaptersType::SelectDescription($sample,' ') }
+    )){
+        $refused=$false;try{& $bad}catch{$refused=$true}
+        if(!$refused){throw 'Invalid adapter selection was admitted'}
+    }
+    $sample[3].Flags=1
+    $refused=$false;try{$null=$adaptersType::SelectLuid($sample,13)}catch{$refused=$true}
+    if(!$refused){throw 'Remote adapter selection was admitted'}
+    $sample[2].Luid=11
+    $refused=$false;try{$null=$adaptersType::SelectLuid($sample,11)}catch{$refused=$true}
+    if(!$refused){throw 'Duplicate adapter LUID was admitted'}
     $options=$optionsType::new()
     if($deviceType::Options($options) -ne 0){throw 'Diagnostics must default to off'}
     $options.GpuValidation=$true
@@ -129,9 +156,18 @@ try{
     if(!$refused){throw 'Invalid message limit was admitted'}
     "PASS compiled faculty $($build.SHA256), synthetic options, message bounds, breadcrumb history, allocation and cycle bounds, and closed-device checks"
 
+    if($ListAdapters){
+        foreach($item in $adaptersType::List()){
+            'Adapter LUID={0} Vendor=0x{1:X4} Device=0x{2:X4} Flags=0x{3:X} Name={4}' -f $item.Luid,$item.VendorId,$item.DeviceId,$item.Flags,$item.Description
+        }
+    }
     if($Device){
         $options.GpuValidation=[bool]$GpuValidation
-        $owner=$deviceType::Open([IntPtr]::Zero,0xB000,$options)
+        $explicit=$PSBoundParameters.ContainsKey('AdapterLuid')
+        $selections=if($explicit){$AdapterLuid}else{@($null)}
+        foreach($selectedLuid in $selections){
+        $owner=if($explicit){$adaptersType::OpenLuid($selectedLuid,0xB000,$options)}else{$deviceType::Open([IntPtr]::Zero,0xB000,$options)}
+        $session=$null
         try{
             if($owner.DeviceAddress() -eq [IntPtr]::Zero){throw 'Device is null'}
             $capture=$owner.Capture(256)
@@ -140,8 +176,31 @@ try{
             $refused=$false
             try{$other=$deviceType::Open([IntPtr]::Zero,0xB000,$different);$other.Dispose()}catch{if($_.ToString() -notmatch 'D3D12 diagnostic settings cannot change after device creation'){throw};$refused=$true}
             if(!$refused){throw 'Changing process-wide settings was admitted'}
-            "PASS default D3D12 device, InfoQueue and DRED configuration; messages $($capture.StoredMessages)"
-        }finally{$owner.Dispose()}
+            if($explicit){
+                $timingType=$assembly.GetType('PscD3D12Timing',$true)
+                $budget=$timingType::ReadBudget($owner,0,0)
+                if($budget.Adapter.Luid -ne $selectedLuid){throw 'Opened adapter LUID differs'}
+                "PASS selected D3D12 device LUID=$selectedLuid, Vendor=$($budget.Adapter.VendorId), Device=$($budget.Adapter.DeviceId), Name=$($budget.Adapter.Description), messages=$($capture.StoredMessages)"
+            }else{"PASS default D3D12 device, InfoQueue and DRED configuration; messages $($capture.StoredMessages)"}
+            if($Timing){
+                $timingType=$assembly.GetType('PscD3D12Timing',$true)
+                $before=[Diagnostics.Stopwatch]::GetTimestamp()
+                $session=$timingType::Open($owner)
+                $after=[Diagnostics.Stopwatch]::GetTimestamp()
+                $session.Submit()
+                $deadline=[Diagnostics.Stopwatch]::StartNew();$result=$null
+                while($null -eq $result -and $deadline.ElapsedMilliseconds -lt 30000){
+                    $result=$session.TryRead()
+                    if($null -eq $result){[Threading.Thread]::Sleep(1)}
+                }
+                if($null -eq $result -or !$result.Frequency -or $result.End -lt $result.Start -or $result.CalibrationCpu -lt $before -or $result.CalibrationCpu -gt $after){throw 'Timestamp or calibration failed'}
+                "PASS empty-list timing LUID=$selectedLuid, GPU frequency=$($result.Frequency), ticks=$($result.End-$result.Start), QPC frequency=$([Diagnostics.Stopwatch]::Frequency)"
+            }
+        }finally{
+            if($null -ne $session){$session.Dispose()}
+            $owner.Dispose()
+        }
+        }
     }
 }finally{
     $resolved=[IO.Path]::GetFullPath($temporary)

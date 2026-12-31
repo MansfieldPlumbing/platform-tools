@@ -16,7 +16,7 @@ $changes=@(& git -C $root status --porcelain=v1 --untracked-files=no -- PSC.ps1)
 if($LASTEXITCODE -ne 0 -or $changes.Count -ne 0){throw 'The pinned PSC compiler has local changes'}
 $directory=[IO.Path]::GetFullPath($OutputDirectory)
 $module=switch($Diagnostic){
-    'D3D12' {@{Name='D3D12Diagnostics';Classes=@('PscD3D12DiagnosticOptions','PscD3D12Message','PscD3D12DispatchIdentity','PscD3D12BreadcrumbOperation','PscD3D12Breadcrumb','PscD3D12Allocation','PscD3D12Evidence','PscD3D12Native','PscD3D12Device','PscD3D12TimestampResult','PscD3D12AdapterIdentity','PscD3D12BudgetResult','PscD3D12Timing')}}
+    'D3D12' {@{Name='D3D12Diagnostics';Classes=@('PscD3D12DiagnosticOptions','PscD3D12Message','PscD3D12DispatchIdentity','PscD3D12BreadcrumbOperation','PscD3D12Breadcrumb','PscD3D12Allocation','PscD3D12Evidence','PscD3D12Native','PscD3D12Device','PscD3D12TimestampResult','PscD3D12AdapterIdentity','PscD3D12BudgetResult','PscD3D12Timing','PscD3D12Adapters')}}
     'Etw' {@{Name='EtwDiagnostics';Classes=@('PscEtwRecord','PscEtwCapture','PscEtwNative','PscEtwCallback','PscEtwSession')}}
     'SecurityEvents' {@{Name='SecurityEvents';Classes=@('PscSecurityEvent','PscSecurityEventNative','PscSecurityEventSubscription')}}
     'Dump' {@{Name='DumpDiagnostics';Classes=@('PscDumpEvidence','PscDumpState','PscDumpNative','PscDumpCallback','PscDumpDebugWork','PscDumpDiagnostics')}}

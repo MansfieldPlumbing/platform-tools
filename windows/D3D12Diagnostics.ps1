@@ -113,6 +113,8 @@ class PscD3D12Native {
     [System.Runtime.InteropServices.UnmanagedCallConv(CallConvs=[Runtime.CompilerServices.CallConvStdcall])]
     static [int] WithInt([IntPtr]$fn,[IntPtr]$self,[int]$value,[IntPtr]$a,[IntPtr]$b){throw 'Native call requires lowering'}
     [System.Runtime.InteropServices.UnmanagedCallConv(CallConvs=[Runtime.CompilerServices.CallConvStdcall])]
+    static [int] IndexOutput([IntPtr]$fn,[IntPtr]$self,[int]$index,[IntPtr]$result){throw 'Native call requires lowering'}
+    [System.Runtime.InteropServices.UnmanagedCallConv(CallConvs=[Runtime.CompilerServices.CallConvStdcall])]
     static [int] CreateDesc([IntPtr]$fn,[IntPtr]$self,[IntPtr]$desc,[IntPtr]$iid,[IntPtr]$result){throw 'Native call requires lowering'}
     [System.Runtime.InteropServices.UnmanagedCallConv(CallConvs=[Runtime.CompilerServices.CallConvStdcall])]
     static [int] ByLuid([IntPtr]$fn,[IntPtr]$self,[long]$luid,[IntPtr]$iid,[IntPtr]$result){throw 'Native call requires lowering'}
@@ -678,7 +680,7 @@ class PscD3D12Timing {
             [PscD3D12Native]::Drop($this.Device);$this.Device=[IntPtr]::Zero
         }finally{[Threading.Monitor]::Exit($this.Sync)}
     }
-    static hidden [PscD3D12AdapterIdentity] DecodeAdapter([IntPtr]$desc,[long]$expectedLuid){
+    static [PscD3D12AdapterIdentity] DecodeAdapter([IntPtr]$desc,[long]$expectedLuid){
         if($desc -eq [IntPtr]::Zero){throw 'DXGI adapter description is null'}
         [long]$luid=[Runtime.InteropServices.Marshal]::ReadInt64($desc,296)
         if($luid -ne $expectedLuid){throw 'DXGI adapter LUID differs from the device'}
@@ -737,6 +739,116 @@ class PscD3D12Timing {
             [PscD3D12Native]::Drop($nativeDevice)
             if($iid -ne [IntPtr]::Zero){[Runtime.InteropServices.Marshal]::FreeHGlobal($iid)}
             if($out -ne [IntPtr]::Zero){[Runtime.InteropServices.Marshal]::FreeHGlobal($out)}
+        }
+    }
+}
+
+# DXGI identities are local to this Windows session. Selection always rejects
+# software and remote adapters, and never substitutes another adapter.
+class PscD3D12Adapters {
+    static [PscD3D12AdapterIdentity] SelectLuid([PscD3D12AdapterIdentity[]]$adapters,[long]$luid){
+        if($null -eq $adapters){throw [ArgumentNullException]::new('adapters')}
+        [PscD3D12AdapterIdentity]$selected=$null
+        foreach($adapter in $adapters){
+            if($null -ne $adapter -and $adapter.Luid -eq $luid){
+                if($null -ne $selected){throw 'The adapter LUID is ambiguous'}
+                $selected=$adapter
+            }
+        }
+        if($null -eq $selected){throw 'The requested adapter LUID was not found'}
+        if(($selected.Flags -band 3) -ne 0){throw 'The requested adapter is software or remote'}
+        return $selected
+    }
+
+    static [PscD3D12AdapterIdentity] SelectDescription([PscD3D12AdapterIdentity[]]$adapters,[string]$description){
+        if($null -eq $adapters -or [string]::IsNullOrWhiteSpace($description)){throw [ArgumentException]::new('An exact adapter description is required')}
+        [PscD3D12AdapterIdentity]$selected=$null
+        foreach($adapter in $adapters){
+            if($null -ne $adapter -and [string]::Equals($adapter.Description,$description,[StringComparison]::OrdinalIgnoreCase)){
+                if($null -ne $selected){throw 'The adapter description is ambiguous; select by LUID'}
+                $selected=$adapter
+            }
+        }
+        if($null -eq $selected){throw 'The requested adapter description was not found'}
+        return [PscD3D12Adapters]::SelectLuid($adapters,$selected.Luid)
+    }
+
+    static hidden [void] CheckHost(){
+        if(![OperatingSystem]::IsWindows() -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne [Runtime.InteropServices.Architecture]::X64){throw [PlatformNotSupportedException]::new('DXGI adapters require Windows x64')}
+    }
+
+    static hidden [PscD3D12AdapterIdentity] Describe([IntPtr]$adapter,[IntPtr]$desc){
+        if($adapter -eq [IntPtr]::Zero){throw 'DXGI adapter is null'}
+        [PscD3D12Native]::Check([PscD3D12Native]::Output([PscD3D12Native]::Slot($adapter,10),$adapter,$desc),'GetDesc1')
+        [long]$luid=[Runtime.InteropServices.Marshal]::ReadInt64($desc,296)
+        return [PscD3D12Timing]::DecodeAdapter($desc,$luid)
+    }
+
+    static [PscD3D12AdapterIdentity[]] List(){
+        [PscD3D12Adapters]::CheckHost()
+        [IntPtr]$factory=[IntPtr]::Zero
+        [IntPtr]$adapter=[IntPtr]::Zero
+        [IntPtr]$iid=[PscD3D12Native]::Iid('1bc6ea02-ef36-464f-bf0c-21ca39e5168a')
+        [IntPtr]$out=[PscD3D12Native]::Memory(8)
+        [IntPtr]$desc=[PscD3D12Native]::Memory(312)
+        $found=[Collections.Generic.List[PscD3D12AdapterIdentity]]::new()
+        try{
+            [PscD3D12Native]::Check([PscD3D12Native]::Factory($iid,$out),'CreateDXGIFactory1')
+            $factory=[Runtime.InteropServices.Marshal]::ReadIntPtr($out)
+            if($factory -eq [IntPtr]::Zero){throw 'DXGI factory is null'}
+            for([int]$index=0;$index -lt 256;$index++){
+                [Runtime.InteropServices.Marshal]::WriteIntPtr($out,[IntPtr]::Zero)
+                [int]$hr=[PscD3D12Native]::IndexOutput([PscD3D12Native]::Slot($factory,12),$factory,$index,$out)
+                if([PscD3D12Native]::Hex($hr) -ceq '0x887A0002'){return $found.ToArray()}
+                [PscD3D12Native]::Check($hr,'EnumAdapters1')
+                $adapter=[Runtime.InteropServices.Marshal]::ReadIntPtr($out)
+                try{$found.Add([PscD3D12Adapters]::Describe($adapter,$desc))}
+                finally{[PscD3D12Native]::Drop($adapter);$adapter=[IntPtr]::Zero}
+            }
+            throw 'DXGI adapter enumeration exceeded the safety bound'
+        }finally{
+            [PscD3D12Native]::Drop($adapter)
+            [PscD3D12Native]::Drop($factory)
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($desc)
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($out)
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($iid)
+        }
+    }
+
+    static [PscD3D12Device] OpenLuid([long]$luid,[int]$level,[PscD3D12DiagnosticOptions]$options){
+        [PscD3D12Adapters]::CheckHost()
+        [PscD3D12AdapterIdentity]$selected=[PscD3D12Adapters]::SelectLuid([PscD3D12Adapters]::List(),$luid)
+        [IntPtr]$factory=[IntPtr]::Zero
+        [IntPtr]$adapter=[IntPtr]::Zero
+        [IntPtr]$iid=[PscD3D12Native]::Iid('1bc6ea02-ef36-464f-bf0c-21ca39e5168a')
+        [IntPtr]$out=[PscD3D12Native]::Memory(8)
+        [IntPtr]$desc=[PscD3D12Native]::Memory(312)
+        [PscD3D12Device]$device=$null
+        try{
+            [PscD3D12Native]::Check([PscD3D12Native]::Factory($iid,$out),'CreateDXGIFactory1')
+            $factory=[Runtime.InteropServices.Marshal]::ReadIntPtr($out)
+            if($factory -eq [IntPtr]::Zero){throw 'DXGI factory is null'}
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($iid);$iid=[IntPtr]::Zero
+            $iid=[PscD3D12Native]::Iid('29038f61-3839-4626-91fd-086879011a05')
+            [Runtime.InteropServices.Marshal]::WriteIntPtr($out,[IntPtr]::Zero)
+            [PscD3D12Native]::Check([PscD3D12Native]::ByLuid([PscD3D12Native]::Slot($factory,26),$factory,$luid,$iid,$out),'EnumAdapterByLuid')
+            $adapter=[Runtime.InteropServices.Marshal]::ReadIntPtr($out)
+            [PscD3D12AdapterIdentity]$now=[PscD3D12Adapters]::Describe($adapter,$desc)
+            if($now.Luid -ne $selected.Luid -or $now.VendorId -ne $selected.VendorId -or $now.DeviceId -ne $selected.DeviceId -or $now.SubsystemId -ne $selected.SubsystemId -or $now.Revision -ne $selected.Revision -or ($now.Flags -band 3) -ne 0){throw 'The selected hardware adapter changed'}
+            $device=[PscD3D12Device]::Open($adapter,$level,$options)
+            [IntPtr]$native=$device.DeviceAddress()
+            $null=[PscD3D12Native]::AdapterLuid([PscD3D12Native]::Slot($native,43),$native,$out)
+            if([Runtime.InteropServices.Marshal]::ReadInt64($out) -ne $luid){throw 'The created D3D12 device uses a different adapter'}
+            [PscD3D12Device]$result=$device
+            $device=$null
+            return $result
+        }finally{
+            if($null -ne $device){$device.Dispose()}
+            [PscD3D12Native]::Drop($adapter)
+            [PscD3D12Native]::Drop($factory)
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($desc)
+            [Runtime.InteropServices.Marshal]::FreeHGlobal($out)
+            if($iid -ne [IntPtr]::Zero){[Runtime.InteropServices.Marshal]::FreeHGlobal($iid)}
         }
     }
 }

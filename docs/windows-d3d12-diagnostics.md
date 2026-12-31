@@ -11,7 +11,13 @@ Use PowerShell 7.7 and a clean checkout of [PSC](https://github.com/MansfieldPlu
 ./tests/windows/Test-D3D12Diagnostics.ps1 -PscPath <path-to-PSC.ps1>
 ```
 
-The build uses PSC's deterministic file-backed compile interface and checks the emitted SHA-256. The host test compiles and loads the output and checks message windows, bounded breadcrumb history, ring overwrite, dispatch association, allocation decoding and lifecycle. It does not create a D3D12 device. On Windows x64, an operator may explicitly run the optional `-Device` check in a fresh process. `-GpuValidation` also requires `-Device` and Windows Graphics Tools. The optional check requests the default adapter and does not establish physical adapter identity or execute a workload.
+The build uses PSC's deterministic file-backed compile interface and checks the emitted SHA-256. The host test compiles and loads the output and checks message windows, bounded breadcrumb history, ring overwrite, dispatch association, allocation decoding, adapter selection and lifecycle. It does not create a D3D12 device. On Windows x64, an operator may explicitly run the optional `-Device` check in a fresh process. `-GpuValidation` also requires `-Device` and Windows Graphics Tools. Without `-AdapterLuid`, this legacy smoke test requests the default adapter. It does not execute a workload.
+
+## Explicit hardware selection
+
+`PscD3D12Adapters.List()` enumerates DXGI adapter descriptions and session-local LUIDs. `SelectDescription(adapters, description)` requires one exact, case-insensitive description. `SelectLuid(adapters, luid)` requires one matching LUID. Both reject software and remote adapters. Duplicate descriptions require selection by LUID. `OpenLuid(luid, level, options)` resolves the hardware adapter again, checks its identity and verifies the created device's LUID. It never falls back to the default adapter. The caller owns and must dispose the returned device.
+
+Use `./tests/windows/Test-D3D12Diagnostics.ps1 -PscPath <path-to-PSC.ps1> -ListAdapters` for read-only enumeration. Use `-Device -AdapterLuid <session-local-LUID>` to test a selected device in a fresh process. Supply `-Timing` for an empty-list timestamp check. Multiple LUIDs may be supplied as an array. Enumeration and an empty device smoke test do not establish model parity or throughput. LUIDs can change between Windows sessions, so record the actual description and vendor/device IDs with workload evidence.
 
 ## Evidence and ownership
 
