@@ -25,6 +25,7 @@ param(
         'help', 'devices', 'shell', 'push', 'pull', 'install', 'pubkey', 'version',
         'start-server', 'kill-server', 'exec-out', 'stream', 'derive-pairing-key',
         'root', 'unroot', 'Set-AdbRoot', 'Set-AdbUnroot',
+        'connect', 'disconnect', 'tcpip', 'usb',
         'Clear-AdbForensicBaseline', 'baseline', 'adb-clean',
         'Get-AdbDeviceCapabilities', 'caps', 'adb-caps',
         'Get-AdbKernelLog', 'dmesg', 'adb-dmesg',
@@ -503,6 +504,9 @@ class UsbAdbClient : IDisposable {
     [Microsoft.Win32.SafeHandles.SafeFileHandle]$_devHandle
     [IntPtr]$_usbHandle = [IntPtr]::Zero
     [Runtime.InteropServices.GCHandle]$_usbPin
+    # Set instead of the USB handles for a network device (Door "tcp:<host>:<port>").
+    [System.Net.Sockets.TcpClient]$_tcp
+    [System.IO.Stream]$_tcpStream
 
     [byte]$_pipeIn = 0
     [byte]$_pipeOut = 0
@@ -538,6 +542,23 @@ class UsbAdbClient : IDisposable {
         $this.Device = $selectedDevice
         $this._rsa = $rsa
         $this._native = $native
+
+        if ($selectedDevice.Door.StartsWith("tcp:")) {
+            $endpoint = ConvertTo-AdbEndpoint ($selectedDevice.Door.Substring(4))
+            $this._tcp = [System.Net.Sockets.TcpClient]::new()
+            $this._tcp.NoDelay = $true
+            # The same ten seconds a USB pipe transfer is given.
+            $this._tcp.ReceiveTimeout = 10000
+            $this._tcp.SendTimeout = 10000
+            try {
+                if (-not $this._tcp.ConnectAsync($endpoint.Host, $endpoint.Port).Wait(5000)) { throw "timed out" }
+            } catch {
+                $this._tcp.Dispose(); $this._tcp = $null
+                throw [System.InvalidOperationException]::new("No answer from network device '$($selectedDevice.FriendlyName)'. Check that it is in TCP mode and on the same network.")
+            }
+            $this._tcpStream = $this._tcp.GetStream()
+            return
+        }
 
         [IntPtr[]]$usbOut = [IntPtr[]]::new(1)
         $this._usbPin = [Runtime.InteropServices.GCHandle]::Alloc($usbOut, [Runtime.InteropServices.GCHandleType]::Pinned)
@@ -678,6 +699,12 @@ class UsbAdbClient : IDisposable {
         [Buffer]::BlockCopy([BitConverter]::GetBytes($sum), 0, $header, 16, 4)
         [Buffer]::BlockCopy([BitConverter]::GetBytes([uint32]($cmd -bxor 0xFFFFFFFF)), 0, $header, 20, 4)
 
+        if ($null -ne $this._tcpStream) {
+            $this._tcpStream.Write($header, 0, 24)
+            if ($data.Length -gt 0) { $this._tcpStream.Write($data, 0, $data.Length) }
+            return
+        }
+
         # Write header
         [uint32[]]$written = [uint32[]]::new(1)
         $hPin = [Runtime.InteropServices.GCHandle]::Alloc($header, [Runtime.InteropServices.GCHandleType]::Pinned)
@@ -716,21 +743,25 @@ class UsbAdbClient : IDisposable {
         $headerBuf = [byte[]]::new($bufSize)
         [uint32[]]$bytesRead = [uint32[]]::new(1)
 
-        $hPin = [Runtime.InteropServices.GCHandle]::Alloc($headerBuf, [Runtime.InteropServices.GCHandleType]::Pinned)
-        $rPin = [Runtime.InteropServices.GCHandle]::Alloc($bytesRead, [Runtime.InteropServices.GCHandleType]::Pinned)
-        try {
-            $ok = $this._native::WinUsb_ReadPipe($this._usbHandle, $this._pipeIn, $hPin.AddrOfPinnedObject(), [uint32]$bufSize, $rPin.AddrOfPinnedObject(), [IntPtr]::Zero)
-            if ($ok -eq 0) {
-                $err = [Runtime.InteropServices.Marshal]::GetLastPInvokeError()
-                throw [System.ComponentModel.Win32Exception]::new([int]$err)
+        if ($null -ne $this._tcpStream) {
+            $this._tcpStream.ReadExactly($headerBuf, 0, 24)
+        } else {
+            $hPin = [Runtime.InteropServices.GCHandle]::Alloc($headerBuf, [Runtime.InteropServices.GCHandleType]::Pinned)
+            $rPin = [Runtime.InteropServices.GCHandle]::Alloc($bytesRead, [Runtime.InteropServices.GCHandleType]::Pinned)
+            try {
+                $ok = $this._native::WinUsb_ReadPipe($this._usbHandle, $this._pipeIn, $hPin.AddrOfPinnedObject(), [uint32]$bufSize, $rPin.AddrOfPinnedObject(), [IntPtr]::Zero)
+                if ($ok -eq 0) {
+                    $err = [Runtime.InteropServices.Marshal]::GetLastPInvokeError()
+                    throw [System.ComponentModel.Win32Exception]::new([int]$err)
+                }
+            } finally {
+                $rPin.Free()
+                $hPin.Free()
             }
-        } finally {
-            $rPin.Free()
-            $hPin.Free()
-        }
 
-        if ($bytesRead[0] -lt 24) {
-            throw "ReadWireMessage: Short read on header ($($bytesRead[0]) bytes; expected 24)."
+            if ($bytesRead[0] -lt 24) {
+                throw "ReadWireMessage: Short read on header ($($bytesRead[0]) bytes; expected 24)."
+            }
         }
 
         $cmd = [BitConverter]::ToUInt32($headerBuf, 0)
@@ -750,7 +781,10 @@ class UsbAdbClient : IDisposable {
         }
 
         $payload = [Array]::Empty[byte]()
-        if ($dLen -gt 0) {
+        if ($dLen -gt 0 -and $null -ne $this._tcpStream) {
+            $payload = [byte[]]::new($dLen)
+            $this._tcpStream.ReadExactly($payload, 0, [int]$dLen)
+        } elseif ($dLen -gt 0) {
             # Round up read buffer to maxPacketIn boundary per aosp-adb/client/transport_usb.cpp line 78
             $rem = $dLen % [uint32]$this._maxPacketIn
             $allocLen = if ($rem -ne 0) { $dLen + ([uint32]$this._maxPacketIn - $rem) } else { $dLen }
@@ -782,7 +816,9 @@ class UsbAdbClient : IDisposable {
 
             $payload = [byte[]]::new($dLen)
             [Buffer]::BlockCopy($readBuf, 0, $payload, 0, [int]$dLen)
+        }
 
+        if ($dLen -gt 0) {
             # Checksum verification (for CNXN/AUTH or protocol < SKIP_CHECKSUM).
             # A zero checksum means the sender did not compute one: adbd writes 0
             # once its transport's protocol version reaches SKIP_CHECKSUM, which can
@@ -1185,6 +1221,11 @@ class UsbAdbClient : IDisposable {
     }
 
     [void] Dispose() {
+        if ($null -ne $this._tcp) {
+            $this._tcp.Dispose()
+            $this._tcp = $null
+            $this._tcpStream = $null
+        }
         if ($this._usbHandle -ne [IntPtr]::Zero) {
             [void]$this._native::WinUsb_Free($this._usbHandle)
             $this._usbHandle = [IntPtr]::Zero
@@ -1348,6 +1389,29 @@ class AdbStream : System.IO.Stream {
 # Device selection: the same rule for command and API calls.
 # =============================================================================
 
+function ConvertTo-AdbEndpoint {
+    <# .SYNOPSIS Parses <host>[:<port>]; the port defaults to 5555. IPv6 addresses go in brackets. #>
+    param([Parameter(Mandatory)] [string] $Address)
+    if ($Address -notmatch '^(?:\[(?<h>[0-9A-Fa-f:.%]+)\]|(?<h>[A-Za-z0-9.-]+))(?::(?<p>\d{1,5}))?$') { throw "Not a <host>[:<port>] address." }
+    $hostName = $Matches['h']
+    $port = if ($Matches['p']) { [int]$Matches['p'] } else { 5555 }
+    if ($port -lt 1 -or $port -gt 65535) { throw "Port outside 1..65535." }
+    [pscustomobject]@{ Host = $hostName; Port = $port; Text = if ($hostName.Contains(':')) { "[$hostName]:$port" } else { "${hostName}:$port" } }
+}
+
+function Add-AdbNetworkDevice {
+    <# .SYNOPSIS The USB device list followed by the connected network endpoints, indexed in that order. #>
+    param([object[]] $UsbDevices = @(), [string[]] $Endpoints = @())
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($d in $UsbDevices) { if ($null -ne $d) { $all.Add($d) } }
+    $n = 0
+    foreach ($e in $Endpoints) {
+        $all.Add([UsbAdbDeviceInfo]::new($all.Count, "Network ADB device $n", "tcp:$e", "tcp:$e"))
+        $n++
+    }
+    return $all.ToArray()
+}
+
 function Select-UsbAdbDevice {
     <#
     .SYNOPSIS
@@ -1407,13 +1471,14 @@ function Invoke-AdbClientOperation {
             $r = $Client.ExecuteShell([string]$Request.Command)
             return @{ Stdout = [string]$r.Stdout; Stderr = [string]$r.Stderr; ExitCode = [int]$r.ExitCode }
         }
-        { $_ -in 'root', 'unroot' } {
+        { $_ -in 'root', 'unroot', 'restart' } {
             $stream = $null
             $memory = [IO.MemoryStream]::new()
             $msg = ''
             $restarting = $false
             try {
-                $stream = [AdbStream]::new($Client, "$($Request.Op):")
+                $service = if ($Request.Op -eq 'restart') { [string]$Request.Service } else { "$($Request.Op):" }
+                $stream = [AdbStream]::new($Client, $service)
                 try { $stream.CopyTo($memory) } catch { $restarting = $true }
                 $msg = [Text.Encoding]::UTF8.GetString($memory.ToArray()).Trim()
                 if ($msg -match 'restarting adbd' -or ($restarting -and -not $msg)) { $restarting = $true }
@@ -1472,6 +1537,8 @@ function Start-AdbServer {
     # The device list from the last enumeration. Enumeration (Get-PnpDevice) costs about a second, so requests reuse
     # it; the devices request refreshes it, and any connection or operation failure discards it.
     $known = $null
+    # Network endpoints added by connect. They last as long as this holder.
+    $endpoints = [System.Collections.Generic.List[string]]::new()
     $running = $true
     while ($running) {
         $pipe = [System.IO.Pipes.NamedPipeServerStreamAcl]::Create($script:AdbPipeName, [System.IO.Pipes.PipeDirection]::InOut, 1,
@@ -1495,8 +1562,28 @@ function Start-AdbServer {
                 }
                 switch ($request.Op) {
                     'kill' { $running = $false; $response = @{ ExitCode = 0 } }
+                    'connect' {
+                        $endpoint = (ConvertTo-AdbEndpoint ([string]$request.Address)).Text
+                        if (-not $clients.ContainsKey("tcp:$endpoint")) {
+                            $client = [UsbAdbClient]::new([UsbAdbDeviceInfo]::new(0, 'Network ADB device', "tcp:$endpoint", "tcp:$endpoint"), $nativeType)
+                            try { $client.Connect() } catch { $client.Dispose(); throw }
+                            $clients["tcp:$endpoint"] = $client
+                        }
+                        if (-not $endpoints.Contains($endpoint)) { $endpoints.Add($endpoint) }
+                        $known = $null
+                        $response = @{ ExitCode = 0 }
+                    }
+                    'disconnect' {
+                        $gone = if ($request.Address) { @((ConvertTo-AdbEndpoint ([string]$request.Address)).Text) } else { @($endpoints) }
+                        foreach ($endpoint in $gone) {
+                            if ($clients.ContainsKey("tcp:$endpoint")) { $clients["tcp:$endpoint"].Dispose(); $clients.Remove("tcp:$endpoint") }
+                            [void]$endpoints.Remove($endpoint)
+                        }
+                        $known = $null
+                        $response = @{ ExitCode = 0 }
+                    }
                     'devices' {
-                        $known = @(Get-UsbAdbDevices)
+                        $known = @(Add-AdbNetworkDevice -UsbDevices @(Get-UsbAdbDevices) -Endpoints $endpoints)
                         $response = @{ ExitCode = 0; Devices = @($known | ForEach-Object {
                             @{ Index = $_.Index; FriendlyName = $_.FriendlyName; RedactedInstanceId = $_.RedactedInstanceId
                                IsAccessible = $_.IsAccessible; AccessError = $_.AccessError; Connected = $clients.ContainsKey($_.InstanceId) } }) }
@@ -1526,9 +1613,9 @@ function Start-AdbServer {
                         }
                     }
                     default {
-                        if ($null -eq $known -or $known.Count -eq 0) { $known = @(Get-UsbAdbDevices) }
+                        if ($null -eq $known -or $known.Count -eq 0) { $known = @(Add-AdbNetworkDevice -UsbDevices @(Get-UsbAdbDevices) -Endpoints $endpoints) }
                         try { $device = Select-UsbAdbDevice -Selector ([string]$request.Device) -Devices $known }
-                        catch { $known = @(Get-UsbAdbDevices); $device = Select-UsbAdbDevice -Selector ([string]$request.Device) -Devices $known }
+                        catch { $known = @(Add-AdbNetworkDevice -UsbDevices @(Get-UsbAdbDevices) -Endpoints $endpoints); $device = Select-UsbAdbDevice -Selector ([string]$request.Device) -Devices $known }
                         $wasCached = $clients.ContainsKey($device.InstanceId)
                         $client = $clients[$device.InstanceId]
                         if ($null -eq $client) {
@@ -1538,14 +1625,14 @@ function Start-AdbServer {
                         }
                         try {
                             $response = Invoke-AdbClientOperation -Client $client -Request $request -Streams $streams
-                            if ($request.Op -in 'root', 'unroot' -and $response.Restarting) {
+                            if ($request.Op -in 'root', 'unroot', 'restart' -and $response.Restarting) {
                                 $client.Dispose(); $clients.Remove($device.InstanceId); $known = $null
                             }
                         }
                         catch {
                             $client.Dispose(); $clients.Remove($device.InstanceId); $known = $null
-                            if ($wasCached -and $request.Op -notin 'root', 'unroot') {
-                                $known = @(Get-UsbAdbDevices)
+                            if ($wasCached -and $request.Op -notin 'root', 'unroot', 'restart') {
+                                $known = @(Add-AdbNetworkDevice -UsbDevices @(Get-UsbAdbDevices) -Endpoints $endpoints)
                                 $device = Select-UsbAdbDevice -Selector ([string]$request.Device) -Devices $known
                                 $client = [UsbAdbClient]::new($device, $nativeType)
                                 try { $client.Connect() } catch { $client.Dispose(); $known = $null; throw }
@@ -2284,6 +2371,28 @@ switch ($Command) {
         if ($Api) { [pscustomobject]$result }
         else { $result.Stdout }
     }
+    'connect' {
+        if ($rest.Count -ne 1) { throw 'Usage: adb.ps1 connect <host>[:<port>]' }
+        $result = Invoke-AdbRequest @{ Op = 'connect'; Address = $rest[0] }
+        if ($result.ExitCode -ne 0) { throw [string]$result.Error }
+        if ($Api) { [pscustomobject]@{ Connected = $true } } else { 'connected' }
+    }
+    'disconnect' {
+        if ($rest.Count -gt 1) { throw 'Usage: adb.ps1 disconnect [<host>[:<port>]]' }
+        $result = Invoke-AdbRequest @{ Op = 'disconnect'; Address = $(if ($rest.Count) { $rest[0] } else { '' }) }
+        if ($result.ExitCode -ne 0) { throw [string]$result.Error }
+        if ($Api) { [pscustomobject]@{ Connected = $false } } else { 'disconnected' }
+    }
+    { $_ -in 'tcpip', 'usb' } {
+        # tcpip: adbd listens on the port until 'usb' or a phone reboot. usb: back to USB only.
+        $port = 5555
+        if ($Command -eq 'tcpip' -and $rest.Count -eq 1) { $port = [int]$rest[0] }
+        if ($port -lt 1 -or $port -gt 65535) { throw 'Port outside 1..65535.' }
+        $service = if ($Command -eq 'tcpip') { "tcpip:$port" } else { 'usb:' }
+        $result = Invoke-AdbRequest @{ Op = 'restart'; Device = $Device; Service = $service }
+        if ($result.ExitCode -ne 0) { throw [string]$result.Error }
+        if ($Api) { [pscustomobject]$result } else { $result.Message }
+    }
     'pubkey' { [UsbAdbCrypto]::GetPublicKeyString() }
     'version' {
         $version = [pscustomobject]@{ Name = 'Android Debug Bridge in PowerShell'; Protocol = '0x01000001'; Transport = 'WinUSB' }
@@ -2363,6 +2472,9 @@ Android Debug Bridge in PowerShell; all implementation is in this file.
   adb.ps1 devices [-l]
   adb.ps1 start-server | kill-server
   adb.ps1 root | unroot
+  adb.ps1 tcpip [<port>] [-s <device>]   # phone listens on the network until 'usb' or a reboot
+  adb.ps1 usb [-s <device>]              # back to USB only
+  adb.ps1 connect <host>[:<port>] | disconnect [<host>[:<port>]]
   adb.ps1 shell|exec-out [-s <device>] <command>
   adb.ps1 push|pull [-s <device>] <source> <destination>
   adb.ps1 install [-s <device>] [-r] <apk>

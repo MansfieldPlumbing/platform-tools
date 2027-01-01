@@ -91,6 +91,24 @@ Commands include `shell` with stdout, stderr and exit status, binary `exec-out`,
 
 The connection holder starts on demand and keeps a connection per device. Requests and streams are synchronous and must not be used concurrently. `start-server` and `kill-server` manage this tool's holder and require its matching registry root. They do not manage the standard ADB server. Do not run other clients against the same USB interface at the same time.
 
+## Network devices (adb over TCP)
+
+The same protocol and key over a socket, for a phone whose USB port should stay free for a wall charger. Switch the phone once over USB, then connect to its address.
+
+```powershell
+& $adb tcpip 5555 -Device 0 -RegistryRoot $registry -NativeArtifact $native -NativeSha256 $digest
+& $adb connect <phone address>:5555 -RegistryRoot $registry -NativeArtifact $native -NativeSha256 $digest
+```
+
+A connected network device appears in `devices` and takes the same commands. The connection lasts until `disconnect` or `kill-server`. A holder started before this feature must be stopped with `kill-server` first.
+
+To put the phone back to USB only, run `usb` against it (over either transport), or restart the phone.
+
+```powershell
+& $adb usb -Device 0 -RegistryRoot $registry -NativeArtifact $native -NativeSha256 $digest
+```
+
+While in TCP mode the phone listens on every network it joins. Hosts still need an authorized key, and the traffic is not encrypted. Wireless debugging (pairing and TLS) is a different mode and is not implemented.
 ## Diagnostics and safety
 
 `caps`, `dmesg`, `tombstones`, `dmabuf`, `fastrpc`, `mem`, `freq`, `trace-start`, `trace-stop`, `bundle`, and `experiment` expose device diagnostics. Availability depends on the device, kernel, permissions and build. Some operations require root or a debuggable build. Inspect availability and errors before interpreting measurements. Unavailable counters are not measurements.
@@ -99,7 +117,7 @@ Device shell commands execute with the privileges granted by the device. Install
 
 Diagnostic bundles, command output and keys can contain private data. Store them securely and review them before sharing. Device paths are supplied explicitly because Android and vendor layouts vary. Tracefs and procfs operations still use the kernel's defined interface names beneath the supplied roots.
 
-Wireless pairing, Android USB-host transport, Linux host transport and concurrent streams are not implemented. `derive-pairing-key` exposes only HKDF derivation and does not perform pairing. This client does not claim complete compatibility with the official ADB CLI.
+Wireless debugging pairing, Android USB-host transport, Linux host transport and concurrent streams are not implemented. `derive-pairing-key` exposes only HKDF derivation and does not perform pairing. This client does not claim complete compatibility with the official ADB CLI.
 
 ## Verification and provenance
 

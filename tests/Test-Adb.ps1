@@ -96,4 +96,77 @@ try {
     $env:PLATFORM_TOOLS_ADB_KEY = $previousKey
 }
 
+# Network transport against a stand-in daemon on the loopback address: token signature, then one stream of 3 MiB.
+$endpoint = ConvertTo-AdbEndpoint 'phone.example'
+if ($endpoint.Port -ne 5555 -or $endpoint.Text -ne 'phone.example:5555') { throw 'Default port failed.' }
+if ((ConvertTo-AdbEndpoint '[::1]:37000').Text -ne '[::1]:37000') { throw 'IPv6 endpoint failed.' }
+foreach ($bad in 'a b', 'host:0', 'host:70000', 'host:1:2') {
+    $rejected = $false
+    try { [void](ConvertTo-AdbEndpoint $bad) } catch { $rejected = $true }
+    if (-not $rejected) { throw "Endpoint '$bad' was accepted." }
+}
+$merged = @(Add-AdbNetworkDevice -UsbDevices @() -Endpoints @('127.0.0.1:5555'))
+if ($merged.Count -ne 1 -or $merged[0].Index -ne 0 -or $merged[0].Door -ne 'tcp:127.0.0.1:5555') { throw 'Network device listing failed.' }
+
+$rsa = [System.Security.Cryptography.RSA]::Create(2048)
+$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+$daemon = Start-ThreadJob -ArgumentList $listener, $rsa -ScriptBlock {
+    param($listener, $rsa)
+    $socket = $listener.AcceptTcpClient()
+    $wire = $socket.GetStream()
+    $receive = {
+        $header = [byte[]]::new(24); $wire.ReadExactly($header, 0, 24)
+        $data = [byte[]]::new([BitConverter]::ToUInt32($header, 12))
+        if ($data.Length) { $wire.ReadExactly($data, 0, $data.Length) }
+        [pscustomobject]@{ Command = [BitConverter]::ToUInt32($header, 0); Arg0 = [BitConverter]::ToUInt32($header, 4); Arg1 = [BitConverter]::ToUInt32($header, 8); Data = $data }
+    }
+    $send = {
+        param([uint32]$command, [uint32]$arg0, [uint32]$arg1, [byte[]]$data = [byte[]]::new(0))
+        $header = [byte[]]::new(24); $i = 0
+        foreach ($word in $command, $arg0, $arg1, ([uint32]$data.Length), ([uint32]0), ([uint32]($command -bxor 0xFFFFFFFF))) {
+            [BitConverter]::GetBytes([uint32]$word).CopyTo($header, $i); $i += 4
+        }
+        $wire.Write($header, 0, 24)
+        if ($data.Length) { $wire.Write($data, 0, $data.Length) }
+    }
+    $null = & $receive                                             # CNXN
+    $token = [byte[]](1..20)
+    & $send 0x48545541 1 0 $token                                  # AUTH TOKEN
+    $answer = & $receive
+    $signed = $rsa.VerifyHash($token, $answer.Data, [System.Security.Cryptography.HashAlgorithmName]::SHA1, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    & $send 0x4e584e43 0x01000001 1048576 ([Text.Encoding]::ASCII.GetBytes('device::ro.product.model=Stand-in;'))
+    $open = & $receive
+    $local = $open.Arg0
+    & $send 0x59414b4f 7 $local                                    # OKAY
+    foreach ($part in 1..3) {
+        $chunk = [byte[]]::new(1048576); [Array]::Fill($chunk, [byte]$part)
+        & $send 0x45545257 7 $local $chunk                         # WRTE
+        do { $reply = & $receive } until ($reply.Command -eq 0x59414b4f)
+    }
+    & $send 0x45534c43 7 $local                                    # CLSE
+    try { while ($true) { $null = & $receive } } catch { }
+    $socket.Dispose()
+    [pscustomobject]@{ Signed = $signed; Service = [Text.Encoding]::UTF8.GetString($open.Data).TrimEnd([char]0) }
+}
+try {
+    $info = @(Add-AdbNetworkDevice -Endpoints @("127.0.0.1:$port"))[0]
+    $network = [UsbAdbClient]::new($info, $rsa, $null)
+    try {
+        $network.Connect()
+        if ($network.GetDeviceProperties()['ro.product.model'] -ne 'Stand-in') { throw 'Network banner failed.' }
+        $stream = [AdbStream]::new($network, 'exec:stand-in')
+        $memory = [IO.MemoryStream]::new()
+        try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+        $bytes = $memory.ToArray()
+        if ($bytes.Length -ne 3145728 -or $bytes[0] -ne 1 -or $bytes[1048576] -ne 2 -or $bytes[3145727] -ne 3) { throw "Network stream failed: $($bytes.Length) bytes." }
+    } finally { $network.Dispose() }
+    $served = $daemon | Wait-Job -Timeout 30 | Receive-Job
+    if (-not $served.Signed -or $served.Service -ne 'exec:stand-in') { throw 'The stand-in daemon saw a bad session.' }
+} finally {
+    $listener.Stop()
+    $daemon | Remove-Job -Force
+}
+
 'ADB device-free checks passed.'
